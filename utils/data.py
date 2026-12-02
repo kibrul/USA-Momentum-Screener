@@ -2,6 +2,7 @@
 Data layer: ticker universe + price history fetching, all via yfinance (free).
 Cached with Streamlit so repeated screener runs don't re-download everything.
 """
+import re
 import time
 
 import pandas as pd
@@ -32,21 +33,102 @@ _REQUEST_HEADERS = {
 }
 
 
-def _fetch_first_working(urls: list[str]) -> str | None:
-    """Tries each mirror URL in order, returns the first successful response text."""
-    last_error = None
+# GitHub-hosted DAILY copy of the Nasdaq stock-screener export (every NASDAQ / NYSE / NYSE American stock, with
+# its last sale price). Used when Nasdaq's own symbol-directory server doesn't hand this host a usable file,
+# which is common on cloud hosts such as Streamlit Community Cloud (datacenter IPs get blocked/challenged and
+# the server answers with an HTML page instead of the file). raw.githubusercontent.com is reachable from them.
+GITHUB_UNIVERSE_BASE = "https://raw.githubusercontent.com/rreichel3/US-Stock-Symbols/main"
+GITHUB_UNIVERSE_FILES = {
+    "nasdaq": [("NASDAQ", f"{GITHUB_UNIVERSE_BASE}/nasdaq/nasdaq_full_tickers.json")],
+    "other": [("NYSE", f"{GITHUB_UNIVERSE_BASE}/nyse/nyse_full_tickers.json"),
+              ("NYSE American", f"{GITHUB_UNIVERSE_BASE}/amex/amex_full_tickers.json")],
+}
+SOURCE_NASDAQTRADER = "Nasdaq Trader symbol directory"
+SOURCE_GITHUB = "GitHub daily Nasdaq-screener copy"
+UNIVERSE_COLUMNS = ["Symbol", "Name", "Exchange", "ETF", "TestIssue", "LastSale", "Source"]
+
+
+def _parse_pipe_table(text: str, required_cols: list[str]) -> pd.DataFrame:
+    """Parses a Nasdaq Trader pipe-delimited file, raising a clear ValueError if the response isn't one."""
+    lines = [l for l in text.splitlines() if l.strip() and not l.startswith("File Creation Time")]
+    if len(lines) < 2 or "|" not in lines[0]:
+        raise ValueError(f"response was not a symbol file (it starts with {text.strip()[:60]!r})")
+    header = [h.strip() for h in lines[0].split("|")]
+    missing = [c for c in required_cols if c not in header]
+    if missing:
+        raise ValueError(f"symbol file is missing columns {missing}")
+    rows = [r.split("|") for r in lines[1:]]
+    rows = [r for r in rows if len(r) == len(header)]  # drop malformed lines
+    if not rows:
+        raise ValueError("symbol file had no data rows")
+    return pd.DataFrame(rows, columns=header)
+
+
+def _fetch_nasdaqtrader(urls: list[str], required_cols: list[str]):
+    """Tries each Nasdaq Trader mirror; returns (DataFrame | None, [reasons each mirror failed])."""
+    reasons = []
     for url in urls:
+        host = url.split("/")[2]
         try:
             resp = requests.get(url, headers=_REQUEST_HEADERS, timeout=20)
             resp.raise_for_status()
-            if resp.text.strip():
-                return resp.text
+            return _parse_pipe_table(resp.text, required_cols), reasons
         except Exception as e:
-            last_error = e
-            continue
-    if last_error:
-        raise last_error
-    return None
+            reasons.append(f"{host}: {str(e)[:140]}")
+    return None, reasons
+
+
+def _load_nasdaq_primary():
+    df, reasons = _fetch_nasdaqtrader(NASDAQ_LISTED_URLS, ["Symbol", "Security Name", "Test Issue", "ETF"])
+    if df is None:
+        return None, reasons
+    out = pd.DataFrame({
+        "Symbol": df["Symbol"].str.strip(), "Name": df["Security Name"], "Exchange": "NASDAQ",
+        "ETF": df["ETF"].str.strip(), "TestIssue": df["Test Issue"].str.strip(),
+        "LastSale": float("nan"), "Source": SOURCE_NASDAQTRADER,
+    })
+    return out, reasons
+
+
+def _load_other_primary():
+    df, reasons = _fetch_nasdaqtrader(OTHER_LISTED_URLS, ["ACT Symbol", "Security Name", "Exchange", "ETF", "Test Issue"])
+    if df is None:
+        return None, reasons
+    exch = df["Exchange"].str.strip()
+    out = pd.DataFrame({
+        "Symbol": df["ACT Symbol"].str.strip(), "Name": df["Security Name"],
+        "Exchange": exch.map(OTHER_EXCHANGE_NAMES).fillna(exch),
+        "ETF": df["ETF"].str.strip(), "TestIssue": df["Test Issue"].str.strip(),
+        "LastSale": float("nan"), "Source": SOURCE_NASDAQTRADER,
+    })
+    return out, reasons
+
+
+def _load_github(group: str):
+    """GitHub fallback for "nasdaq" or "other" (NYSE + NYSE American). Returns (DataFrame | None, [reasons])."""
+    frames, reasons = [], []
+    for exchange, url in GITHUB_UNIVERSE_FILES[group]:
+        try:
+            resp = requests.get(url, headers=_REQUEST_HEADERS, timeout=30)
+            resp.raise_for_status()
+            data = resp.json()
+            if not isinstance(data, list) or not data or "symbol" not in data[0]:
+                raise ValueError("unexpected JSON layout")
+            raw = pd.DataFrame(data)
+            lastsale = raw["lastsale"] if "lastsale" in raw else pd.Series(float("nan"), index=raw.index)
+            frames.append(pd.DataFrame({
+                # Nasdaq's screener writes class shares as BRK/B; the rest of this app expects BRK.B
+                "Symbol": raw["symbol"].astype(str).str.strip().str.replace("/", ".", regex=False),
+                "Name": raw["name"] if "name" in raw else "",
+                "Exchange": exchange, "ETF": "N", "TestIssue": "N",   # the stock screener excludes ETFs and test issues
+                "LastSale": pd.to_numeric(lastsale.astype(str).str.replace(r"[$,]", "", regex=True), errors="coerce"),
+                "Source": SOURCE_GITHUB,
+            }))
+        except Exception as e:
+            reasons.append(f"{exchange} file on GitHub: {str(e)[:140]}")
+    if not frames:
+        return None, reasons
+    return pd.concat(frames, ignore_index=True), reasons
 
 OTHER_EXCHANGE_NAMES = {
     "A": "NYSE American",
@@ -56,58 +138,79 @@ OTHER_EXCHANGE_NAMES = {
     "V": "IEX",
 }
 
-# Security-name keywords that indicate a non-common-equity instrument.
-# Used to filter the raw listing down to plain common/ordinary shares.
-# Note: plain "depositary shares" (ADRs like BABA, TSM) are NOT excluded —
-# those trade as ordinary equity. Only *preferred* depositary shares are
-# caught, via the "preferred"/"pfd" keywords below.
-_NON_EQUITY_KEYWORDS = [
-    "warrant", "warrants", " right", "rights", " unit", "units,",
-    "preferred", " pfd", "notes", "debenture",
-    "bond", "etf", "etn", "exchange traded", "index fund", " fund",
-    "trust preferred", "convertible", "subordinated",
-]
+# Security-name words that indicate a non-common-equity instrument. Matched as WHOLE WORDS (\b...\b): the old
+# plain-substring match wrongly dropped real stocks ("Netflix" contains "etf", "United" contains "unit", ...).
+# Plain "depositary shares" (ADRs like BABA, TSM) are NOT excluded; only *preferred* depositary shares are,
+# via "preferred"/"pfd".
+_NON_EQUITY_PATTERN = (
+    r"\b(?:warrants?|rights?|units?|preferred|pfd|notes?|debentures?|bonds?|etf|etn|"
+    r"exchange traded|index fund|funds?|trust preferred|convertible|subordinated)\b"
+)
 
 
 @st.cache_data(ttl=60 * 60 * 24, show_spinner=False)
-def fetch_full_listed_universe(include_nasdaq: bool = True, include_nyse_other: bool = True) -> pd.DataFrame:
+def _load_listed_universe(include_nasdaq: bool, include_nyse_other: bool):
     """
-    Downloads Nasdaq's public symbol directory files and returns a combined
-    DataFrame of every listed symbol with columns:
-    Symbol, Name, Exchange, ETF (Y/N), TestIssue (Y/N)
+    Returns (DataFrame, notes). Each exchange group tries the Nasdaq Trader files first (they carry the reliable
+    ETF / test-issue flags) and falls back to the GitHub daily copy. RAISES if nothing could be loaded, because
+    Streamlit never caches an exception, so a failed download is retried on the next run instead of being
+    remembered for 24 hours.
     """
-    frames = []
-
+    groups = []
     if include_nasdaq:
-        try:
-            text = _fetch_first_working(NASDAQ_LISTED_URLS)
-            lines = [l for l in text.splitlines() if l and not l.startswith("File Creation Time")]
-            df = pd.DataFrame([l.split("|") for l in lines[1:]], columns=lines[0].split("|"))
-            df = df.rename(columns={"Security Name": "Name", "Test Issue": "TestIssue"})
-            df["Exchange"] = "NASDAQ"
-            frames.append(df[["Symbol", "Name", "Exchange", "ETF", "TestIssue"]])
-        except Exception as e:
-            st.warning(f"Could not fetch NASDAQ listing from any mirror: {e}")
-
+        groups.append(("NASDAQ", _load_nasdaq_primary, "nasdaq"))
     if include_nyse_other:
-        try:
-            text = _fetch_first_working(OTHER_LISTED_URLS)
-            lines = [l for l in text.splitlines() if l and not l.startswith("File Creation Time")]
-            df = pd.DataFrame([l.split("|") for l in lines[1:]], columns=lines[0].split("|"))
-            df = df.rename(columns={"ACT Symbol": "Symbol", "Security Name": "Name", "Test Issue": "TestIssue"})
-            df["Exchange"] = df["Exchange"].map(OTHER_EXCHANGE_NAMES).fillna(df["Exchange"])
-            frames.append(df[["Symbol", "Name", "Exchange", "ETF", "TestIssue"]])
-        except Exception as e:
-            st.warning(f"Could not fetch NYSE/other listing from any mirror: {e}")
+        groups.append(("NYSE/other", _load_other_primary, "other"))
+
+    frames, notes = [], []
+    for label, primary, github_key in groups:
+        df, reasons = primary()
+        if df is not None:
+            frames.append(df)
+            continue
+        notes.append(f"{label}: Nasdaq Trader file not usable from this host ({'; '.join(reasons)}).")
+        df, reasons = _load_github(github_key)
+        if df is not None:
+            frames.append(df)
+            notes.append(f"{label}: using the GitHub-hosted daily copy of the Nasdaq stock screener instead.")
+        else:
+            notes.append(f"{label}: the GitHub copy failed too ({'; '.join(reasons)}).")
 
     if not frames:
-        return pd.DataFrame(columns=["Symbol", "Name", "Exchange", "ETF", "TestIssue"])
+        raise RuntimeError(" ".join(notes) if notes else "no exchange selected")
 
     combined = pd.concat(frames, ignore_index=True)
     combined = combined.dropna(subset=["Symbol"])
     combined = combined[combined["Symbol"].str.len() > 0]
     combined = combined.drop_duplicates(subset="Symbol")
-    return combined.reset_index(drop=True)
+    return combined.reset_index(drop=True), notes
+
+
+def fetch_full_listed_universe(include_nasdaq: bool = True, include_nyse_other: bool = True) -> pd.DataFrame:
+    """
+    Every listed NASDAQ / NYSE symbol as a DataFrame with columns
+    Symbol, Name, Exchange, ETF (Y/N), TestIssue (Y/N), LastSale (float, NaN if the source has no price), Source.
+    Shows which source was used (and why a fallback was needed) in the app. Returns an empty frame on total failure.
+    """
+    try:
+        df, notes = _load_listed_universe(include_nasdaq, include_nyse_other)
+    except Exception as e:
+        st.error(f"Could not load the NASDAQ/NYSE symbol list from any source. {e}")
+        return pd.DataFrame(columns=UNIVERSE_COLUMNS)
+    if notes:
+        st.info("Symbol list: " + " ".join(notes))
+    return df
+
+
+def prices_from_listing(universe: pd.DataFrame) -> pd.Series:
+    """
+    Last sale prices carried by the symbol list itself (the GitHub copy has them), indexed by YF_Symbol.
+    Lets the price filter run with no extra downloads. Empty Series when the list has no prices.
+    """
+    if "LastSale" not in universe.columns or "YF_Symbol" not in universe.columns:
+        return pd.Series(dtype=float)
+    s = universe.set_index("YF_Symbol")["LastSale"].dropna()
+    return s[~s.index.duplicated()]
 
 
 def filter_equities_only(universe: pd.DataFrame) -> pd.DataFrame:
@@ -120,11 +223,7 @@ def filter_equities_only(universe: pd.DataFrame) -> pd.DataFrame:
     df = df[df["ETF"].str.upper() != "Y"]
     df = df[df["TestIssue"].str.upper() != "Y"]
 
-    name_lower = df["Name"].str.lower()
-    mask_excluded = pd.Series(False, index=df.index)
-    for kw in _NON_EQUITY_KEYWORDS:
-        mask_excluded |= name_lower.str.contains(kw, regex=False)
-    df = df[~mask_excluded]
+    df = df[~df["Name"].fillna("").str.contains(_NON_EQUITY_PATTERN, case=False, regex=True)]
 
     # Keep only reasonably "normal" ticker symbols (letters, digits, . - ^)
     df = df[df["Symbol"].str.match(r"^[A-Za-z0-9.\-^]+$")]
@@ -150,7 +249,7 @@ def fetch_last_close_prices(tickers: list[str], chunk_size: int = 200, pause_sec
         try:
             data = yf.download(
                 chunk, period="5d", interval="1d", group_by="ticker",
-                auto_adjust=True, threads=True, progress=False,
+                auto_adjust=True, threads=False, progress=False,
             )
         except Exception:
             data = None
@@ -214,7 +313,7 @@ def fetch_price_history(tickers: tuple[str, ...], period: str = "6mo", interval:
         try:
             data = yf.download(
                 chunk, period=period, interval=interval, group_by="ticker",
-                auto_adjust=True, threads=True, progress=False,
+                auto_adjust=True, threads=False, progress=False,
             )
         except Exception:
             data = None
